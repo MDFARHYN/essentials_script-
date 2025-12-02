@@ -1,0 +1,111 @@
+#!/bin/bash
+set -e
+
+SERVER_IP="localhost"  # CHANGE THIS to your server IP address for production use
+VITESS_PATH="/usr/local/vitess"
+
+# Detect OS type
+if [ -f /etc/debian_version ]; then
+    OS="debian"
+elif [ -f /etc/redhat-release ]; then
+    OS="yum"
+else
+    echo "Unsupported OS"
+    exit 1
+fi
+
+echo "Detected OS: $OS"
+
+# Install MySQL, etcd, curl
+if [ "$OS" == "debian" ]; then
+    sudo apt update
+    sudo apt install -y mysql-server etcd-server etcd-client curl jq
+    sudo service mysql stop || true
+    sudo service etcd stop || true
+    sudo systemctl disable mysql || true
+    sudo systemctl disable etcd || true
+elif [ "$OS" == "yum" ]; then
+    sudo yum -y localinstall https://dev.mysql.com/get/mysql80-community-release-el8-3.noarch.rpm
+    sudo yum -y install mysql-community-server etcd curl jq
+    sudo systemctl stop mysqld || true
+    sudo systemctl stop etcd || true
+    sudo systemctl disable mysqld || true
+    sudo systemctl disable etcd || true
+fi
+
+# Install Node via NVM
+echo "Installing NVM and Node.js..."
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.5/install.sh | bash
+
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+[ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"
+
+nvm install 22
+nvm use 22
+npm install -g npm@10
+echo "Node version: $(node -v), npm version: $(npm -v)"
+
+# Disable AppArmor or SELinux
+if [ "$OS" == "debian" ]; then
+    echo "Disabling AppArmor for MySQL..."
+    sudo ln -s /etc/apparmor.d/usr.sbin.mysqld /etc/apparmor.d/disable/ || true
+    sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.mysqld || true
+    sudo aa-status | grep mysqld || echo "No AppArmor profile found for mysqld"
+elif [ "$OS" == "yum" ]; then
+    echo "Disabling SELinux temporarily..."
+    sudo setenforce 0
+fi
+
+# Install Vitess
+echo "Installing Vitess..."
+version="v22.0"
+url="$(curl -s https://api.github.com/repos/vitessio/vitess/releases \
+    | jq --arg version "${version}" -r '[.[] | select(.tag_name | contains($version))] | sort_by(.created_at) | reverse | .[0:1] | .[] | .assets[] | select(.content_type | contains("application/gzip")) | .browser_download_url')"
+file="${url##*/}"
+
+curl -LO "${url}"
+tar -xzf ${file}
+cd ${file/.tar.gz/}
+sudo mkdir -p ${VITESS_PATH}
+sudo cp -r * ${VITESS_PATH}/
+
+# Add Vitess to PATH permanently
+echo "export PATH=${VITESS_PATH}/bin:\$PATH" >> ~/.bashrc
+export PATH=${VITESS_PATH}/bin:$PATH
+echo "Vitess PATH added. You can now run vtctl, vtadmin, etc."
+
+# Copy example files
+echo "Setting up Vitess example cluster..."
+mkdir -p ~/my-vitess-example
+cp -r ${VITESS_PATH}/{examples,web} ~/my-vitess-example
+
+# Replace hostname -f with server IP in common/env.sh
+echo "Updating common/env.sh with server IP..."
+ENV_FILE=~/my-vitess-example/examples/common/env.sh
+if [ -f "$ENV_FILE" ]; then
+    sed -i "s/\$(hostname -f)/${SERVER_IP}/g" "$ENV_FILE"
+    sed -i "s/\`hostname -f\`/${SERVER_IP}/g" "$ENV_FILE"
+    echo "Updated hostname to ${SERVER_IP} in $ENV_FILE"
+else
+    echo "Warning: $ENV_FILE not found. Skipping hostname replacement."
+fi
+
+# Build vtadmin-web with compatible TypeScript
+echo "Building vtadmin-web..."
+cd ~/my-vitess-example/web/vtadmin
+rm -rf node_modules package-lock.json
+npm install --save-dev typescript@5.1.6
+npm install
+npm run build
+
+# Start initial cluster
+cd ~/my-vitess-example/examples/local
+
+# Ensure Vitess binaries are in PATH for this shell
+export PATH=${VITESS_PATH}/bin:$PATH
+
+./101_initial_cluster.sh
+
+echo "Vitess setup completed successfully! Access vtadmin at http://${SERVER_IP}:14201"
+echo "You can now run Vitess commands from anywhere, e.g., vtctlclient, vtadmin, vtgate."
